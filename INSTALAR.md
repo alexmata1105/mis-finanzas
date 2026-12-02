@@ -5,14 +5,14 @@ Solo hay que subir esta carpeta a internet una vez (gratis, con GitHub Pages) y 
 
 ## Paso 1 · Subir la app (una sola vez, desde el Lenovo)
 
-1. Descomprime `MisFinanzas-web.zip`. Verás una carpeta con `index.html`, `app.js`, `engine.js`, `styles.css`, `sw.js`, `manifest.webmanifest` y la carpeta `icons`.
+1. Descomprime `MisFinanzas-web.zip`. Verás 11 archivos sueltos: `index.html`, `app.js`, `engine.js`, `styles.css`, `sw.js`, `manifest.webmanifest`, los tres iconos `.png` e `INSTALAR.md`.
 2. Entra en **https://github.com** y crea una cuenta gratuita (*Sign up*).
 3. Arriba a la derecha pulsa **+ › New repository**:
    - *Repository name*: `mis-finanzas`
    - Marca **Public** (el plan gratuito solo publica webs de repositorios públicos).
    - Pulsa **Create repository**.
 4. En la página del repositorio pulsa el enlace **uploading an existing file**.
-5. Arrastra **todo el contenido** de la carpeta (los archivos y la carpeta `icons`) a la ventana del navegador. Espera a que se suban y pulsa **Commit changes**.
+5. Selecciona **todos los archivos** (Ctrl + A) y arrástralos a la ventana del navegador. Espera a que se suban y pulsa **Commit changes**.
 6. Ve a **Settings › Pages**. En *Build and deployment › Source* elige **Deploy from a branch**, rama **main**, carpeta **/ (root)**, y pulsa **Save**.
 7. Espera 1 o 2 minutos y recarga esa página: aparecerá tu dirección, del tipo
    `https://TU-USUARIO.github.io/mis-finanzas/`

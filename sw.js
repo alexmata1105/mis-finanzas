@@ -1,7 +1,7 @@
 // Permite usar la app sin conexión. Cambia VERSION al publicar cambios.
-const VERSION = 'mf-v1';
+const VERSION = 'mf-v3';
 const FILES = ['./', 'index.html', 'styles.css', 'engine.js', 'app.js', 'manifest.webmanifest',
-  'icons/apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png'];
+  'apple-touch-icon.png', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
 });

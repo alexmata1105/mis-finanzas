@@ -4,6 +4,8 @@
   const E = window.Engine;
   const KEY = 'misfinanzas.data.v1';
   const $ = (s, r = document) => r.querySelector(s);
+  // El botón de datos de demostración solo aparece abriendo la app con ?dev=1 en la dirección.
+  const DEV_MODE = /[?&]dev=1\b/.test(location.search);
 
   // ======================================================================
   // Datos
@@ -48,7 +50,7 @@
 
   function freshState() {
     return { version: 1, accounts: [], categories: [], movements: [], investments: [], budgets: [], goals: [],
-      settings: { onboarded: false, theme: 'system', hide: false, pinHash: null, lastBackup: null } };
+      settings: { onboarded: false, theme: 'system', hide: false, pinHash: null, faceId: null, lastBackup: null } };
   }
   function seedCategories() {
     if (S.categories.length) return;
@@ -138,7 +140,7 @@
   // Estado de la interfaz
   // ======================================================================
   const UI = {
-    tab: 'home', stack: [], menu: false, sheets: [], unlocked: !S.settings.pinHash, pin: '',
+    tab: 'home', stack: [], menu: false, sheets: [], unlocked: !(S.settings.pinHash || S.settings.faceId), pin: '', faceTried: false, faceBusy: false,
     analysis: { g: 'mes', offset: 0 }, search: '', filter: null, onbStep: 0, planningSeg: 0, catKind: 'gasto'
   };
   const emptyFilter = () => ({ kinds: [], cats: [], methods: [], accs: [], from: '', to: '' });
@@ -473,16 +475,17 @@
         <div class="small muted">Apariencia</div>
         <div class="seg">${[['system', 'Automático'], ['light', 'Claro'], ['dark', 'Oscuro']].map(([k, l]) => `<button class="${S.settings.theme === k ? 'on' : ''}" data-a="theme" data-arg="${k}">${l}</button>`).join('')}</div></div>
         <div class="card flush" style="margin-top:10px">${sw('Ocultar importes', '🙈', '#8E8E93', S.settings.hide, 'toggleHide')}
-        ${sw('Bloqueo con código', '🔒', '#30D158', !!S.settings.pinHash, 'togglePin')}</div>
-        <div class="group-foot">El código se pide al abrir la app y al volver a ella. Tus datos se guardan solo en este iPhone.</div></div>
+        ${sw('Desbloquear con Face ID', '🙂', '#0A84FF', !!S.settings.faceId, 'toggleFace')}
+        ${sw('Código de respaldo', '🔒', '#30D158', !!S.settings.pinHash, 'togglePin')}</div>
+        <div class="group-foot">Al abrir la app o volver a ella se pide Face ID. El código de 4 cifras sirve de respaldo si Face ID falla. Tus datos se guardan solo en este iPhone.</div></div>
       <div><div class="group-label">Datos</div><div class="card flush">
         ${row('💾', '#FF9F0A', 'Copia de seguridad', 'push', 'backup')}${row('🔗', '#64D2FF', 'Integraciones y automatizaciones', 'push', 'integrations')}
         ${row('📱', '#5E5CE6', 'Cómo instalar la app', 'push', 'install')}</div></div>
       <div><div class="group-label">Desarrollo y datos</div><div class="card flush">
-        ${row('🪄', '#BF5AF2', 'Cargar datos de demostración', 'demoLoad', '', '')}
+        ${DEV_MODE ? row('🪄', '#BF5AF2', 'Cargar datos de demostración', 'demoLoad', '', '') : ''}
         ${hasDemo ? row('🧹', '#FF453A', '<span class="neg">Eliminar datos de demostración</span>', 'demoRemove', '', '') : ''}
         ${row('⚠️', '#FF453A', '<span class="neg">Borrar todos mis datos</span>', 'eraseAll', '', '')}</div>
-        <div class="group-foot">Los datos de demostración van marcados y se eliminan sin tocar tus movimientos reales.</div></div>
+        <div class="group-foot">Si alguna vez aparecen datos «(demo)», este botón los elimina sin tocar tus movimientos reales.</div></div>
       <div class="muted small" style="text-align:center">Versión 1.0 · Funciona sin conexión</div></div>`;
   }
 
@@ -660,8 +663,75 @@
       <div class="group-foot">Tus inversiones (ETFs, acciones, cripto…) se añaden después desde Inicio › Inversiones.</div>
       <button class="btn" style="margin-top:22px" data-a="onbFinish">Comenzar</button></div>`;
   }
+  // Face ID mediante WebAuthn (llave de acceso guardada en el iPhone). La firma se verifica
+  // localmente con la clave pública registrada, así que no basta con «saltarse» el diálogo.
+  const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const unb64u = (s) => { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; return Uint8Array.from(atob(s), (c) => c.charCodeAt(0)); };
+  function derToRaw(der) {
+    // ECDSA DER (SEQUENCE{INTEGER r, INTEGER s}) → r||s de 32 bytes cada uno
+    let i = 2; if (der[1] & 0x80) i += der[1] & 0x7f;
+    const read = () => { i++; const len = der[i++]; let v = der.slice(i, i + len); i += len; while (v.length > 32 && v[0] === 0) v = v.slice(1); const out = new Uint8Array(32); out.set(v, 32 - v.length); return out; };
+    const r = read(), s2 = read(), raw = new Uint8Array(64); raw.set(r, 0); raw.set(s2, 32); return raw;
+  }
+  const FaceID = {
+    async available() {
+      try { return !!(window.PublicKeyCredential && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()); } catch (e) { return false; }
+    },
+    async register() {
+      const cred = await navigator.credentials.create({ publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        rp: { name: 'Mis Finanzas', id: location.hostname },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'Mis Finanzas', displayName: 'Mis Finanzas (desbloqueo)' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+        authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'preferred' },
+        attestation: 'none', timeout: 60000 } });
+      const pk = cred.response.getPublicKey ? cred.response.getPublicKey() : null;
+      return { id: b64u(cred.rawId), pk: pk ? b64u(pk) : null };
+    },
+    async verify(saved) {
+      const challenge = crypto.getRandomValues(new Uint8Array(32));
+      const a = await navigator.credentials.get({ publicKey: { challenge, rpId: location.hostname, userVerification: 'required', timeout: 60000,
+        allowCredentials: [{ type: 'public-key', id: unb64u(saved.id), transports: ['internal', 'hybrid'] }] } });
+      const r = a.response;
+      const cd = JSON.parse(new TextDecoder().decode(r.clientDataJSON));
+      if (cd.type !== 'webauthn.get' || cd.challenge !== b64u(challenge)) return false;
+      const ad = new Uint8Array(r.authenticatorData);
+      if (!(ad[32] & 0x04)) return false; // la cara/huella ha sido verificada
+      if (!saved.pk) return true;
+      const key = await crypto.subtle.importKey('spki', unb64u(saved.pk), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+      const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', r.clientDataJSON));
+      const data = new Uint8Array(ad.length + hash.length); data.set(ad); data.set(hash, ad.length);
+      return crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, derToRaw(new Uint8Array(r.signature)), data);
+    }
+  };
+  async function faceUnlock(auto = false) {
+    if (!S.settings.faceId || UI.faceBusy) return;
+    UI.faceBusy = true;
+    try {
+      if (await FaceID.verify(S.settings.faceId)) { UI.unlocked = true; UI.pin = ''; render(); }
+      else toast('No se ha podido verificar tu identidad');
+    } catch (e) {
+      if (!auto) toast(e && e.name === 'NotAllowedError' ? 'Face ID cancelado. Pulsa el botón para reintentarlo.' : 'Face ID no disponible. Usa tu código.');
+    } finally { UI.faceBusy = false; }
+  }
+  async function enableFaceId() {
+    if (!(await FaceID.available())) {
+      alert('Este iPhone no permite usar Face ID en la app.\nComprueba en Ajustes › Face ID y código que Face ID está activado, y en Ajustes › [tu nombre] › iCloud › Contraseñas y llavero que el Llavero de iCloud está activado.');
+      return false;
+    }
+    try {
+      S.settings.faceId = await FaceID.register(); save(); toast('Face ID activado'); render(); return true;
+    } catch (e) {
+      alert('No se pudo activar Face ID (' + (e && e.name || 'error') + ').\nAsegúrate de abrir la app desde el icono de la pantalla de inicio y de tener activado el Llavero de iCloud.');
+      return false;
+    }
+  }
+
   function lockScreen() {
-    return `<div class="lock"><div style="font-size:56px">🔒</div><b style="font-size:24px">Mis Finanzas</b><div style="opacity:.85">Introduce tu código</div>
+    const face = S.settings.faceId ? `<button class="btn" style="background:rgba(255,255,255,.22);max-width:300px;display:flex;align-items:center;justify-content:center;gap:10px" data-a="faceUnlock">
+      <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2M9 9v1M15 9v1M12 9v4h-1M9 16c1.8 1.3 4.2 1.3 6 0"/></svg>Desbloquear con Face ID</button>` : '';
+    return `<div class="lock"><img src="icon-192.png" alt="" style="width:76px;height:76px;border-radius:18px;box-shadow:0 8px 24px rgba(0,0,0,.3)"><b style="font-size:24px">Mis Finanzas</b>
+      ${face}<div style="opacity:.85">${S.settings.faceId ? 'o introduce tu código' : 'Introduce tu código'}</div>
       <div class="pin-dots">${[0, 1, 2, 3].map((i) => `<i class="${UI.pin.length > i ? 'f' : ''}"></i>`).join('')}</div>
       <div class="pinpad">${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `<button data-a="pinKey" data-arg="${n}">${n}</button>`).join('')}
         <span></span><button data-a="pinKey" data-arg="0">0</button><button data-a="pinKey" data-arg="del" style="background:none;font-size:18px">Borrar</button></div></div>`;
@@ -684,7 +754,7 @@
   }
   const fieldRow = (label, input) => `<div class="field"><label>${label}</label>${input}</div>`;
   const textIn = (f, v, ph = '', extra = '') => `<input data-f="${f}" value="${esc(v)}" placeholder="${esc(ph)}" ${extra}>`;
-  const amountIn = (f, v, ph = '0,00 €') => `<input data-f="${f}" value="${esc(v)}" placeholder="${ph}" inputmode="decimal">`;
+  const amountIn = (f, v, ph = '0,00 €') => `<input data-f="${f}" value="${esc(v)}" placeholder="${ph}" inputmode="decimal" enterkeyhint="done">`;
   const swatches = (field, value) => `<div class="swatches">${PALETTE.map((c) => `<button data-a="set" data-arg="${field}|${c}" class="${value === c ? 'on' : ''}" style="background:${c}" aria-label="Color"></button>`).join('')}</div>`;
   const emojiGrid = (field, value, list) => `<div class="emoji-grid">${list.map((e) => `<button data-a="set" data-arg="${field}|${e}" class="${value === e ? 'on' : ''}">${e}</button>`).join('')}</div>`;
 
@@ -713,7 +783,7 @@
         const k = st.kind, color = k === 'gasto' ? 'var(--neg)' : k === 'ingreso' ? 'var(--pos)' : '#0A84FF';
         const parsed = E.parse(st.amount);
         let h = `<div class="group" style="padding:4px 14px 10px"><div class="small muted" style="text-align:center;padding-top:10px">${k === 'gasto' ? 'Cantidad gastada' : k === 'ingreso' ? 'Cantidad recibida' : 'Cantidad a mover'}</div>
-          <div class="amount-in"><input data-f="amount" data-live="1" value="${esc(st.amount)}" inputmode="decimal" placeholder="0" style="color:${color}" autofocus><span>€</span></div>
+           <div class="amount-in"><input data-f="amount" data-live="1" enterkeyhint="done" value="${esc(st.amount)}" inputmode="decimal" placeholder="0" style="color:${color}" autofocus><span>€</span></div>
           <div id="mv-invalid">${st.amount && parsed == null ? '<div class="small neg" style="text-align:center">Cantidad no válida</div>' : ''}</div></div>`;
         if (k === 'ingreso') h += `<div class="group-label">Concepto</div><div class="group"><div class="field">${textIn('note', st.note, 'Ej.: Nómina de diciembre', 'class="left"')}</div></div>`;
         if (k !== 'transferencia') {
@@ -1001,7 +1071,7 @@
     // ---------- Código de bloqueo ----------
     pin: {
       title: () => 'Código de bloqueo',
-      init() { return { a: '', b: '' }; },
+      init(thenFace) { return { a: '', b: '', thenFace: !!thenFace }; },
       body(st) {
         return `<div class="group">${fieldRow('Código (4 cifras)', `<input data-f="a" value="${esc(st.a)}" inputmode="numeric" maxlength="4" type="password">`)}
           ${fieldRow('Repite el código', `<input data-f="b" value="${esc(st.b)}" inputmode="numeric" maxlength="4" type="password">`)}</div>
@@ -1010,7 +1080,8 @@
       async save(st) {
         if (!/^\d{4}$/.test(st.a)) return 'El código debe tener 4 cifras.';
         if (st.a !== st.b) return 'Los códigos no coinciden.';
-        S.settings.pinHash = await sha(st.a); save(); toast('Bloqueo activado'); render();
+        S.settings.pinHash = await sha(st.a); save(); toast('Código guardado'); render();
+        if (st.thenFace) setTimeout(() => enableFaceId(), 400);
         return true;
       }
     }
@@ -1135,9 +1206,9 @@
         const parsed = JSON.parse(r.result), data = parsed.data || parsed;
         if (!Array.isArray(data.movements) || !Array.isArray(data.accounts)) throw new Error('formato');
         if (!confirm(`Restaurar la copia (${data.movements.length} movimientos, ${data.accounts.length} cuentas)?\nSe reemplazarán los datos actuales.`)) return;
-        const keepPin = S.settings.pinHash;
+        const keepPin = S.settings.pinHash, keepFace = S.settings.faceId;
         S = Object.assign(freshState(), data);
-        S.settings = Object.assign(freshState().settings, data.settings, { onboarded: true, pinHash: keepPin });
+        S.settings = Object.assign(freshState().settings, data.settings, { onboarded: true, pinHash: keepPin, faceId: keepFace });
         save(); UI.stack = []; UI.tab = 'home'; render(); toast('Copia restaurada');
       } catch (e) { alert('El archivo no es una copia válida de Mis Finanzas.'); }
     };
@@ -1177,7 +1248,7 @@
     async sheetSave() {
       const sh = topSheet(); if (!sh) return;
       const r = await SHEETS[sh.type].save(sh.st);
-      if (r === true) { UI.sheets.pop(); renderSheet(); render(); }
+      if (r === true) { if (document.activeElement) document.activeElement.blur(); UI.sheets.pop(); renderSheet(); render(); }
       else if (r) alert(r);
     },
     sheetCancel() { closeSheet(); },
@@ -1188,10 +1259,21 @@
     theme(t) { S.settings.theme = t; save(); applyTheme(); render(); },
     async togglePin(_, el) {
       if (S.settings.pinHash) {
-        if (confirm('¿Desactivar el bloqueo con código?')) { S.settings.pinHash = null; save(); toast('Bloqueo desactivado'); }
+        const msg = S.settings.faceId ? '¿Quitar el código? También se desactivará Face ID, porque el código es su respaldo.' : '¿Desactivar el bloqueo con código?';
+        if (confirm(msg)) { S.settings.pinHash = null; S.settings.faceId = null; save(); toast('Bloqueo desactivado'); }
         render();
       } else { el.checked = false; openSheet('pin'); }
     },
+    async toggleFace(_, el) {
+      if (S.settings.faceId) {
+        if (confirm('¿Desactivar el desbloqueo con Face ID? Seguirá pidiéndose tu código.')) { S.settings.faceId = null; save(); toast('Face ID desactivado'); }
+        render(); return;
+      }
+      el.checked = false;
+      if (!S.settings.pinHash) { alert('Primero crea un código de 4 cifras de respaldo, por si alguna vez Face ID no funciona.'); openSheet('pin', true); return; }
+      await enableFaceId();
+    },
+    faceUnlock() { faceUnlock(false); },
     async pinKey(k) {
       if (k === 'del') UI.pin = UI.pin.slice(0, -1); else if (UI.pin.length < 4) UI.pin += k;
       if (UI.pin.length === 4) {
@@ -1239,7 +1321,10 @@
     deleteGoal(id) { if (!confirm('¿Eliminar el objetivo?')) return; S.goals = S.goals.filter((g) => g.id !== id); save(); UI.sheets = []; renderSheet(); render(); },
     exportBackup() { exportBackup(); },
     exportCSV() { exportCSV(); },
-    demoLoad() { loadDemo(); render(); toast('Datos de demostración cargados'); },
+    demoLoad() {
+      if (!confirm('¿Cargar datos de DEMOSTRACIÓN?\nSe añadirán cuentas y movimientos inventados (marcados «demo») para probar la app.')) return;
+      loadDemo(); render(); toast('Datos de demostración cargados');
+    },
     demoRemove() { if (confirm('¿Eliminar los datos de demostración? Tus datos reales no se tocan.')) { removeDemo(); render(); toast('Datos de demostración eliminados'); } },
     eraseAll() {
       if (!confirm('¿Borrar TODOS tus datos? Se eliminarán cuentas, movimientos, inversiones, presupuestos y objetivos.')) return;
@@ -1284,12 +1369,24 @@
   function render(scrollTop = false) {
     for (const k in CHARTS) delete CHARTS[k];
     const view = $('#view'), bar = $('#tabbar');
-    if (S.settings.pinHash && !UI.unlocked) { view.innerHTML = lockScreen(); view.style.padding = '0'; bar.style.display = 'none'; return; }
+    if ((S.settings.pinHash || S.settings.faceId) && !UI.unlocked) {
+      view.innerHTML = lockScreen(); view.style.padding = '0'; bar.style.display = 'none';
+      if (S.settings.faceId && !UI.faceTried && document.visibilityState === 'visible') { UI.faceTried = true; setTimeout(() => faceUnlock(true), 250); }
+      return;
+    }
     if (!S.settings.onboarded) { view.innerHTML = pageOnboarding(); view.style.padding = '0'; bar.style.display = 'none'; return; }
     view.style.padding = ''; bar.style.display = '';
     view.innerHTML = pageCurrent();
     renderTabbar(); renderMenu();
     if (scrollTop) window.scrollTo(0, 0);
+  }
+  function saveText(sh) {
+    const st = sh.st, edit = st.editingId || st.id;
+    if (sh.type === 'movement') return edit ? 'Guardar cambios' : { gasto: 'Guardar gasto', ingreso: 'Guardar ingreso', transferencia: 'Hacer transferencia' }[st.kind];
+    if (sh.type === 'invOp') return edit ? 'Guardar cambios' : { compra: 'Registrar compra', venta: 'Registrar venta', valoracion: 'Actualizar valor' }[st.kind];
+    if (sh.type === 'filters') return 'Aplicar filtros';
+    if (sh.type === 'pin') return 'Guardar código';
+    return edit ? 'Guardar cambios' : 'Guardar';
   }
   function renderSheet(keepScroll = false) {
     const host = $('#sheet');
@@ -1300,8 +1397,11 @@
     const sameSheet = host.dataset.key === String(UI.sheets.length) + sh.type;
     host.dataset.key = String(UI.sheets.length) + sh.type;
     host.innerHTML = `<div class="sheet-wrap" style="${sameSheet ? 'animation:none' : ''}"><div class="sheet" style="${sameSheet ? 'animation:none' : ''}">
-      <div class="sheet-head"><button class="l" data-a="sheetCancel">Cancelar</button><b>${esc(def.title(sh.st))}</b><button class="r" data-a="sheetSave">${def.saveLabel || 'Guardar'}</button></div>
-      <div class="sheet-body">${def.body(sh.st)}</div></div></div>`;
+      <div class="sheet-head"><button class="l" data-a="sheetCancel" aria-label="Volver">${IC.back}<span>Volver</span></button><b>${esc(def.title(sh.st))}</b>
+        <button class="r" data-a="sheetSave">${def.saveLabel ? 'Aplicar' : 'Guardar'}</button></div>
+      <div class="sheet-body">${def.body(sh.st)}
+        <div class="sheet-actions"><button class="btn save" data-a="sheetSave">✓ ${esc(saveText(sh))}</button>
+        <button class="btn ghost" data-a="sheetCancel">Cancelar y volver</button></div></div></div></div>`;
     document.body.style.overflow = 'hidden';
     const body = host.querySelector('.sheet-body');
     body.scrollTop = scroll;
@@ -1337,6 +1437,17 @@
     sh.st[f] = el.type === 'checkbox' ? el.checked : el.value;
     if (el.tagName === 'SELECT' || el.dataset.rerender) renderSheet(true);
   });
+  // Con el teclado abierto, iOS desplaza la pantalla: ajustamos el formulario a la zona visible
+  // para que la cabecera (Volver / Guardar) no desaparezca nunca.
+  if (window.visualViewport) {
+    const vv = window.visualViewport, root = document.documentElement;
+    const fit = () => { root.style.setProperty('--vvh', vv.height + 'px'); root.style.setProperty('--vvt', vv.offsetTop + 'px'); };
+    vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit); fit();
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && topSheet() && e.target.matches('#sheet input:not([type=checkbox])')) { e.preventDefault(); e.target.blur(); A.sheetSave(); }
+    if (e.key === 'Escape' && topSheet()) closeSheet();
+  });
   $('#scrim').addEventListener('click', () => { UI.menu = false; renderMenu(); });
   $('#addmenu').innerHTML = [
     ['newMov', 'gasto', '💸', '#FF453A', 'Añadir gasto', 'Comida, ocio, transporte…'],
@@ -1346,7 +1457,9 @@
   ].map(([a, arg, ic, col, t, s]) => `<button class="menu-opt" data-a="${a}" data-arg="${arg}">${badge(ic, col, 'lg')}<div style="flex:1"><b>${t}</b><span>${s}</span></div><span class="chev">›</span></button>`).join('');
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden' && S.settings.pinHash) { UI.unlocked = false; UI.pin = ''; UI.sheets = []; renderSheet(); render(); }
+    const locked = S.settings.pinHash || S.settings.faceId;
+    if (document.visibilityState === 'hidden' && locked) { UI.unlocked = false; UI.pin = ''; UI.faceTried = false; UI.sheets = []; renderSheet(); render(); }
+    else if (document.visibilityState === 'visible' && locked && !UI.unlocked && !UI.faceTried) render();
   });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
 
